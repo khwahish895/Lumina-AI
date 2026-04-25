@@ -1,0 +1,54 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 0. Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Helper Primitives
+    function isSignedIn() { return request.auth != null && request.auth.token.email_verified == true; }
+    function isOwner(userId) { return isSignedIn() && request.auth.uid == userId; }
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isValidId(id) { return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$'); }
+
+    // Phase 1: User Profiles
+    match /users/{userId} {
+      function isValidUser(data) {
+        return data.keys().hasAll(['uid', 'email', 'credits', 'createdAt']) &&
+               data.uid == request.auth.uid &&
+               data.email is string &&
+               data.credits is int &&
+               data.credits >= 0 &&
+               data.createdAt is timestamp;
+      }
+
+      allow get: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidUser(incoming()) && incoming().credits == 5; // Initial free credits
+      allow update: if isOwner(userId) && (
+        // Action: Deduct Credit (Server-side handled but rules check shape)
+        (incoming().diff(existing()).affectedKeys().hasOnly(['credits']) && incoming().credits == existing().credits - 1) ||
+        // Action: Update Profile Info (e.g. settings)
+        (incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL']) && incoming().credits == existing().credits)
+      );
+    }
+
+    // Phase 2: AI Generations
+    match /generations/{generationId} {
+      function isValidGeneration(data) {
+        return data.keys().hasAll(['id', 'userId', 'prompt', 'imageUrl', 'createdAt']) &&
+               data.userId == request.auth.uid &&
+               data.prompt is string && data.prompt.size() <= 1000 &&
+               data.imageUrl is string && data.imageUrl.size() <= 2048 &&
+               data.createdAt == request.time;
+      }
+
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow get: if isOwner(resource.data.userId);
+      allow create: if isSignedIn() && isValidGeneration(incoming());
+      // No updates for generations - they are immutable
+      allow delete: if isOwner(existing().userId);
+    }
+  }
+}
